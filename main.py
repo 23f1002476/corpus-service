@@ -877,153 +877,24 @@ async def build_corpus(request: Request):
         "digests": digests,
         "lineage": lineage,
     }
-    # ============================================================
-# BQML EXPERIMENT GATE
-# ============================================================
-
-BQML_RUNS = {}
-
-
-SAFE_INTEGER_MAX = 9007199254740991
-
-TIMESTAMP_RE_BQML = re.compile(
-    r"^"
-    r"(\d{4})-(\d{2})-(\d{2})"
-    r"T"
-    r"(\d{2}):(\d{2}):(\d{2})"
-    r"(?:\.(\d{1,3}))?"
-    r"(Z|[+-]\d{2}:\d{2})"
-    r"$"
-)
-
-HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
-
-
-def bqml_valid_safe_integer(value):
-    return (
-        isinstance(value, int)
-        and not isinstance(value, bool)
-        and 0 <= value <= SAFE_INTEGER_MAX
-    )
-
-
-def bqml_parse_timestamp(value):
-    if not isinstance(value, str):
-        return None
-
-    match = TIMESTAMP_RE_BQML.fullmatch(value)
-
-    if match is None:
-        return None
-
-    (
-        year,
-        month,
-        day,
-        hour,
-        minute,
-        second,
-        fraction,
-        offset,
-    ) = match.groups()
-
-    year = int(year)
-    month = int(month)
-    day = int(day)
-    hour = int(hour)
-    minute = int(minute)
-    second = int(second)
-
-    if offset == "Z":
-        offset_minutes = 0
-    else:
-        sign = 1 if offset[0] == "+" else -1
-        offset_hour = int(offset[1:3])
-        offset_minute = int(offset[4:6])
-
-        if offset_hour > 14:
-            return None
-
-        if offset_minute > 59:
-            return None
-
-        if offset_hour == 14 and offset_minute != 0:
-            return None
-
-        offset_minutes = sign * (
-            offset_hour * 60 + offset_minute
-        )
-
-    milliseconds = (
-        0
-        if fraction is None
-        else int(fraction.ljust(3, "0"))
-    )
-
-    try:
-        tz = timezone(
-            timedelta(minutes=offset_minutes)
-        )
-
-        dt = datetime(
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            milliseconds * 1000,
-            tzinfo=tz,
-        )
-
-        return dt.astimezone(timezone.utc)
-
-    except ValueError:
-        return None
-
-
-def bqml_timestamp_key(value):
-    dt = bqml_parse_timestamp(value)
-
-    if dt is None:
-        return None
-
-    return dt
-
-
-def bqml_json(value):
-    return json.dumps(
-        value,
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-
-
-def bqml_digest(value):
-    return hashlib.sha256(
-        bqml_json(value).encode("utf-8")
-    ).hexdigest()
-
-
-def bqml_invalid_input_response():
-    return JSONResponse(
-        status_code=400,
-        content={"error": "INVALID_INPUT"},
-    )
-
-
-# ============================================================
-# SELECTION VALIDATION
-# ============================================================
-
 def validate_bqml_selection(body):
-    errors = []
+    """
+    Validate the structural contract for a selection request.
+
+    Returns:
+        (True, []) when valid
+        (False, ["INVALID_INPUT"]) when malformed
+    """
 
     if not isinstance(body, dict):
-        return False, errors
+        return False, ["INVALID_INPUT"]
 
     if body.get("phase") != "select":
-        return False, errors
+        return False, ["INVALID_INPUT"]
+
+    # --------------------------------------------------------
+    # runId
+    # --------------------------------------------------------
 
     run_id = body.get("runId")
 
@@ -1032,146 +903,198 @@ def validate_bqml_selection(body):
         or len(run_id) == 0
         or len(run_id) > 128
     ):
-        errors.append("INVALID_INPUT")
+        return False, ["INVALID_INPUT"]
+
+    # --------------------------------------------------------
+    # forbiddenFeatures
+    # --------------------------------------------------------
 
     forbidden = body.get("forbiddenFeatures")
 
     if not isinstance(forbidden, list):
-        errors.append("INVALID_INPUT")
-    elif any(not isinstance(x, str) for x in forbidden):
-        errors.append("INVALID_INPUT")
+        return False, ["INVALID_INPUT"]
+
+    if any(
+        not isinstance(feature, str)
+        for feature in forbidden
+    ):
+        return False, ["INVALID_INPUT"]
+
+    # --------------------------------------------------------
+    # numTrialsLimit
+    # --------------------------------------------------------
 
     limit = body.get("numTrialsLimit")
 
-    if not (
-        isinstance(limit, int)
-        and not isinstance(limit, bool)
-        and limit > 0
+    if (
+        not isinstance(limit, int)
+        or isinstance(limit, bool)
+        or limit <= 0
     ):
-        errors.append("INVALID_INPUT")
+        return False, ["INVALID_INPUT"]
+
+    # --------------------------------------------------------
+    # rows
+    # --------------------------------------------------------
 
     rows = body.get("rows")
 
     if not isinstance(rows, list) or len(rows) == 0:
-        errors.append("INVALID_INPUT")
-    else:
-        seen_ids = set()
+        return False, ["INVALID_INPUT"]
 
-        for row in rows:
+    row_ids = set()
 
-            if not isinstance(row, dict):
-                errors.append("INVALID_INPUT")
-                continue
+    for row in rows:
 
-            required = {
-                "id",
-                "entity",
-                "eventTime",
-                "predictionTime",
-                "version",
-                "split",
-                "features",
-            }
+        if not isinstance(row, dict):
+            return False, ["INVALID_INPUT"]
 
-            if set(row.keys()) != required:
-                errors.append("INVALID_INPUT")
-                continue
+        if set(row.keys()) != {
+            "id",
+            "entity",
+            "eventTime",
+            "predictionTime",
+            "version",
+            "split",
+            "features",
+        }:
+            return False, ["INVALID_INPUT"]
 
-            if not isinstance(row["id"], str):
-                errors.append("INVALID_INPUT")
-            elif row["id"] in seen_ids:
-                errors.append("INVALID_INPUT")
-            else:
-                seen_ids.add(row["id"])
+        # ID
+        if not isinstance(row["id"], str):
+            return False, ["INVALID_INPUT"]
 
-            if not isinstance(row["entity"], str):
-                errors.append("INVALID_INPUT")
+        if row["id"] in row_ids:
+            return False, ["INVALID_INPUT"]
 
-            if bqml_parse_timestamp(row["eventTime"]) is None:
-                errors.append("INVALID_INPUT")
+        row_ids.add(row["id"])
 
-            if bqml_parse_timestamp(row["predictionTime"]) is None:
-                errors.append("INVALID_INPUT")
+        # Entity
+        if not isinstance(row["entity"], str):
+            return False, ["INVALID_INPUT"]
 
-            if not bqml_valid_safe_integer(row["version"]):
-                errors.append("INVALID_INPUT")
+        # eventTime
+        if (
+            bqml_parse_timestamp(
+                row["eventTime"]
+            )
+            is None
+        ):
+            return False, ["INVALID_INPUT"]
 
-            if row["split"] not in {"TRAIN", "EVAL"}:
-                errors.append("INVALID_INPUT")
+        # predictionTime
+        if (
+            bqml_parse_timestamp(
+                row["predictionTime"]
+            )
+            is None
+        ):
+            return False, ["INVALID_INPUT"]
 
-            if not isinstance(row["features"], dict):
-                errors.append("INVALID_INPUT")
-            else:
-                for feature in row["features"].values():
+        # version
+        if not bqml_valid_safe_integer(
+            row["version"]
+        ):
+            return False, ["INVALID_INPUT"]
 
-                    if not isinstance(feature, dict):
-                        errors.append("INVALID_INPUT")
-                        continue
+        # split
+        if row["split"] not in {
+            "TRAIN",
+            "EVAL",
+        }:
+            return False, ["INVALID_INPUT"]
 
-                    if set(feature.keys()) != {
-                        "value",
-                        "availableAt",
-                    }:
-                        errors.append("INVALID_INPUT")
-                        continue
+        # features
+        if not isinstance(
+            row["features"],
+            dict,
+        ):
+            return False, ["INVALID_INPUT"]
 
-                    if bqml_parse_timestamp(
-                        feature["availableAt"]
-                    ) is None:
-                        errors.append("INVALID_INPUT")
+        for feature_name, feature in (
+            row["features"].items()
+        ):
 
-        # entity/eventTime deduplication is performed later.
+            if not isinstance(
+                feature_name,
+                str,
+            ):
+                return False, ["INVALID_INPUT"]
+
+            if not isinstance(
+                feature,
+                dict,
+            ):
+                return False, ["INVALID_INPUT"]
+
+            if set(feature.keys()) != {
+                "value",
+                "availableAt",
+            }:
+                return False, ["INVALID_INPUT"]
+
+            if (
+                bqml_parse_timestamp(
+                    feature["availableAt"]
+                )
+                is None
+            ):
+                return False, ["INVALID_INPUT"]
+
+    # --------------------------------------------------------
+    # trials
+    # --------------------------------------------------------
 
     trials = body.get("trials")
 
     if not isinstance(trials, list):
-        errors.append("INVALID_INPUT")
-    else:
-        seen_trials = set()
+        return False, ["INVALID_INPUT"]
 
-        for trial in trials:
+    trial_ids = set()
 
-            if not isinstance(trial, dict):
-                errors.append("INVALID_INPUT")
-                continue
+    for trial in trials:
 
-            if set(trial.keys()) != {
-                "trialId",
-                "status",
-                "evalMetric",
-            }:
-                errors.append("INVALID_INPUT")
-                continue
+        if not isinstance(trial, dict):
+            return False, ["INVALID_INPUT"]
 
-            trial_id = trial["trialId"]
+        if set(trial.keys()) != {
+            "trialId",
+            "status",
+            "evalMetric",
+        }:
+            return False, ["INVALID_INPUT"]
 
-            if not bqml_valid_safe_integer(trial_id):
-                errors.append("INVALID_INPUT")
-            elif trial_id in seen_trials:
-                errors.append("INVALID_INPUT")
-            else:
-                seen_trials.add(trial_id)
+        trial_id = trial["trialId"]
 
-            if trial["status"] not in {
-                "SUCCEEDED",
-                "FAILED",
-            }:
-                errors.append("INVALID_INPUT")
+        if not bqml_valid_safe_integer(
+            trial_id
+        ):
+            return False, ["INVALID_INPUT"]
 
-            metric = trial["evalMetric"]
+        if trial_id in trial_ids:
+            return False, ["INVALID_INPUT"]
 
-            if (
-                not isinstance(metric, (int, float))
-                or isinstance(metric, bool)
-            ):
-                errors.append("INVALID_INPUT")
+        trial_ids.add(trial_id)
 
-    return len(errors) == 0, errors
+        if trial["status"] not in {
+            "SUCCEEDED",
+            "FAILED",
+        }:
+            return False, ["INVALID_INPUT"]
 
+        metric = trial["evalMetric"]
 
-# ============================================================
-# SELECTION
-# ============================================================
+        if (
+            not isinstance(
+                metric,
+                (int, float),
+            )
+            or isinstance(metric, bool)
+        ):
+            return False, ["INVALID_INPUT"]
+
+    return True, []
+
 
 def bqml_select(body):
 
@@ -1179,52 +1102,63 @@ def bqml_select(body):
 
     run_id = body.get("runId")
 
-    # --------------------------------------------------------
-    # Contract validation
-    # --------------------------------------------------------
-
     if not valid:
-
         return {
-            "runId": run_id if isinstance(run_id, str) else "",
+            "runId": (
+                run_id
+                if isinstance(run_id, str)
+                else ""
+            ),
             "selectedTrialId": None,
             "trainRowIds": [],
             "evalRowIds": [],
             "featureNames": [],
             "datasetDigest": None,
-            "reasonCodes": ["INVALID_INPUT"],
+            "reasonCodes": [
+                "INVALID_INPUT"
+            ],
         }
 
     rows = body["rows"]
     trials = body["trials"]
 
-    # --------------------------------------------------------
-    # Trial limit
-    # --------------------------------------------------------
-
     reason_codes = []
 
-    if len(trials) > body["numTrialsLimit"]:
-        reason_codes.append("TRIAL_LIMIT_EXCEEDED")
+    # ========================================================
+    # TRIAL LIMIT
+    # ========================================================
 
-    # --------------------------------------------------------
-    # Deduplicate rows
-    # --------------------------------------------------------
+    if len(trials) > body["numTrialsLimit"]:
+        reason_codes.append(
+            "TRIAL_LIMIT_EXCEEDED"
+        )
+
+    # ========================================================
+    # DEDUPLICATE BY:
+    #
+    # [entity, UTC(eventTime)]
+    #
+    # Highest version wins.
+    # UTF-8-smallest ID breaks ties.
+    # ========================================================
 
     grouped = {}
 
     for row in rows:
 
-        event_dt = bqml_timestamp_key(
+        event_time = bqml_parse_timestamp(
             row["eventTime"]
         )
 
         key = (
             row["entity"],
-            event_dt,
+            event_time,
         )
 
-        grouped.setdefault(key, []).append(row)
+        grouped.setdefault(
+            key,
+            [],
+        ).append(row)
 
     retained_rows = []
 
@@ -1237,61 +1171,80 @@ def bqml_select(body):
             )
         )
 
-        retained_rows.append(group[0])
-
-    # --------------------------------------------------------
-    # Feature eligibility
-    # --------------------------------------------------------
-
-    forbidden = set(body["forbiddenFeatures"])
-
-    feature_sets = [
-        set(row["features"].keys())
-        for row in retained_rows
-    ]
-
-    if feature_sets:
-        eligible_features = set.intersection(
-            *feature_sets
+        retained_rows.append(
+            group[0]
         )
+
+    # ========================================================
+    # SHARED FEATURES
+    #
+    # Feature must:
+    # 1. exist in EVERY retained row
+    # 2. not be forbidden
+    # 3. be point-in-time safe for EVERY row
+    # ========================================================
+
+    forbidden = set(
+        body["forbiddenFeatures"]
+    )
+
+    if retained_rows:
+
+        shared_features = set(
+            retained_rows[0]["features"].keys()
+        )
+
+        for row in retained_rows[1:]:
+
+            shared_features &= set(
+                row["features"].keys()
+            )
+
     else:
-        eligible_features = set()
+        shared_features = set()
 
-    eligible_features -= forbidden
+    shared_features -= forbidden
 
-    for feature_name in list(eligible_features):
+    eligible_features = []
 
-        eligible = True
+    for feature_name in shared_features:
+
+        point_in_time_safe = True
 
         for row in retained_rows:
 
-            available_at = bqml_parse_timestamp(
-                row["features"][feature_name][
-                    "availableAt"
-                ]
+            available_at = (
+                bqml_parse_timestamp(
+                    row["features"][
+                        feature_name
+                    ]["availableAt"]
+                )
             )
 
-            prediction_time = bqml_parse_timestamp(
-                row["predictionTime"]
+            prediction_time = (
+                bqml_parse_timestamp(
+                    row["predictionTime"]
+                )
             )
 
             if available_at > prediction_time:
-                eligible = False
+                point_in_time_safe = False
                 break
 
-        if not eligible:
-            eligible_features.remove(
+        if point_in_time_safe:
+            eligible_features.append(
                 feature_name
             )
 
     feature_names = sorted(
         eligible_features,
-        key=lambda x: x.encode("utf-8"),
+        key=lambda name:
+            name.encode("utf-8"),
     )
 
-    # --------------------------------------------------------
-    # TRAIN / EVAL IDs
-    # --------------------------------------------------------
+    # ========================================================
+    # TRAIN / EVAL IDS
+    # ========================================================
 
     train_row_ids = sorted(
         [
@@ -1299,7 +1252,8 @@ def bqml_select(body):
             for row in retained_rows
             if row["split"] == "TRAIN"
         ],
-        key=lambda x: x.encode("utf-8"),
+        key=lambda value:
+            value.encode("utf-8"),
     )
 
     eval_row_ids = sorted(
@@ -1308,14 +1262,15 @@ def bqml_select(body):
             for row in retained_rows
             if row["split"] == "EVAL"
         ],
-        key=lambda x: x.encode("utf-8"),
+        key=lambda value:
+            value.encode("utf-8"),
     )
 
-    # --------------------------------------------------------
-    # Successful finite trials
-    # --------------------------------------------------------
+    # ========================================================
+    # SUCCESSFUL FINITE TRIALS
+    # ========================================================
 
-    successful = []
+    successful_trials = []
 
     for trial in trials:
 
@@ -1324,45 +1279,57 @@ def bqml_select(body):
 
         metric = trial["evalMetric"]
 
-        if not isinstance(metric, (int, float)):
-            continue
-
         if not math.isfinite(metric):
             continue
 
-        successful.append(trial)
+        successful_trials.append(
+            trial
+        )
 
-    if not successful:
+    # ========================================================
+    # NO SUCCESSFUL TRIAL
+    # ========================================================
+
+    if not successful_trials:
+
         reason_codes.append(
             "NO_SUCCESSFUL_TRIAL"
         )
 
-    # --------------------------------------------------------
-    # Select trial
-    # --------------------------------------------------------
+    # ========================================================
+    # SELECT BEST TRIAL
+    #
+    # Highest metric.
+    # Exact tie → smallest trialId.
+    # ========================================================
 
     selected_trial_id = None
 
-    if successful:
+    if successful_trials:
 
-        successful.sort(
+        successful_trials.sort(
             key=lambda trial: (
                 -trial["evalMetric"],
                 trial["trialId"],
             )
         )
 
-        selected_trial_id = successful[0][
-            "trialId"
-        ]
+        selected_trial_id = (
+            successful_trials[0]["trialId"]
+        )
+
+    # ========================================================
+    # DETERMINISTIC OUTPUT
+    # ========================================================
 
     reason_codes = sorted_reason_codes(
         reason_codes
     )
 
     if reason_codes:
-        dataset_digest = None
+
         selected_trial_id = None
+        dataset_digest = None
 
     else:
 
@@ -1376,7 +1343,7 @@ def bqml_select(body):
             digest_payload
         )
 
-    response = {
+    return {
         "runId": run_id,
         "selectedTrialId": selected_trial_id,
         "trainRowIds": train_row_ids,
@@ -1385,452 +1352,3 @@ def bqml_select(body):
         "datasetDigest": dataset_digest,
         "reasonCodes": reason_codes,
     }
-
-    return response
-
-
-# ============================================================
-# EVALUATION VALIDATION
-# ============================================================
-
-def validate_bqml_evaluation(body):
-
-    errors = []
-
-    if not isinstance(body, dict):
-        return False
-
-    if body.get("phase") != "evaluate":
-        return False
-
-    if (
-        not isinstance(body.get("runId"), str)
-        or not body["runId"]
-        or len(body["runId"]) > 128
-    ):
-        errors.append("INVALID_INPUT")
-
-    if not bqml_valid_safe_integer(
-        body.get("selectedTrialId")
-    ):
-        errors.append("INVALID_INPUT")
-
-    digest = body.get("datasetDigest")
-
-    if (
-        not isinstance(digest, str)
-        or HEX64_RE.fullmatch(digest) is None
-    ):
-        errors.append("INVALID_INPUT")
-
-    metric_floor = body.get("metricFloor")
-
-    if (
-        not isinstance(metric_floor, (int, float))
-        or isinstance(metric_floor, bool)
-        or not math.isfinite(metric_floor)
-        or metric_floor < 0
-        or metric_floor > 1
-    ):
-        errors.append("INVALID_INPUT")
-
-    required_slices = body.get(
-        "requiredSlices"
-    )
-
-    if not isinstance(required_slices, dict):
-        errors.append("INVALID_INPUT")
-    else:
-        for name, floor in required_slices.items():
-
-            if not isinstance(name, str):
-                errors.append("INVALID_INPUT")
-                continue
-
-            if (
-                not isinstance(floor, (int, float))
-                or isinstance(floor, bool)
-                or not math.isfinite(floor)
-                or floor < 0
-                or floor > 1
-            ):
-                errors.append("INVALID_INPUT")
-
-    rows = body.get("rows")
-
-    if not isinstance(rows, list):
-        errors.append("INVALID_INPUT")
-    else:
-
-        for row in rows:
-
-            if not isinstance(row, dict):
-                errors.append("INVALID_TEST_ROW")
-                continue
-
-            if set(row.keys()) != {
-                "label",
-                "prediction",
-                "slice",
-            }:
-                errors.append("INVALID_TEST_ROW")
-                continue
-
-            if row["label"] not in {0, 1}:
-                errors.append("INVALID_TEST_ROW")
-
-            if row["prediction"] not in {0, 1}:
-                errors.append("INVALID_TEST_ROW")
-
-            if (
-                not isinstance(row["slice"], str)
-                or row["slice"] == ""
-            ):
-                errors.append("INVALID_TEST_ROW")
-
-    bytes_processed = body.get(
-        "bytesProcessed"
-    )
-    max_bytes = body.get("maxBytes")
-
-    if not bqml_valid_safe_integer(
-        bytes_processed
-    ):
-        errors.append("INVALID_INPUT")
-
-    if not bqml_valid_safe_integer(
-        max_bytes
-    ):
-        errors.append("INVALID_INPUT")
-
-    return (
-        len(errors) == 0,
-        sorted_reason_codes(errors),
-    )
-
-
-# ============================================================
-# EVALUATION
-# ============================================================
-
-def bqml_evaluate(body):
-
-    basic_valid, validation_codes = (
-        validate_bqml_evaluation(body)
-    )
-
-    run_id = (
-        body.get("runId")
-        if isinstance(body, dict)
-        else ""
-    )
-
-    selected_trial_id = (
-        body.get("selectedTrialId")
-        if isinstance(body, dict)
-        else None
-    )
-
-    dataset_digest = (
-        body.get("datasetDigest")
-        if isinstance(body, dict)
-        else None
-    )
-
-    bytes_processed = (
-        body.get("bytesProcessed")
-        if isinstance(body, dict)
-        and isinstance(
-            body.get("bytesProcessed"),
-            int,
-        )
-        else 0
-    )
-
-    reason_codes = list(validation_codes)
-
-    # --------------------------------------------------------
-    # Invalid basic input
-    # --------------------------------------------------------
-
-    if not basic_valid:
-
-        return {
-            "runId": run_id,
-            "selectedTrialId": selected_trial_id,
-            "datasetDigest": dataset_digest,
-            "testMetric": None,
-            "criticalSlicePass": False,
-            "decision": "reject",
-            "bytesProcessed": bytes_processed,
-            "reasonCodes": sorted_reason_codes(
-                reason_codes
-            ),
-        }
-
-    # --------------------------------------------------------
-    # Lineage
-    # --------------------------------------------------------
-
-    stored = BQML_RUNS.get(run_id)
-
-    if (
-        stored is None
-        or stored["selectedTrialId"]
-        != selected_trial_id
-        or stored["datasetDigest"]
-        != dataset_digest
-        or stored["selectedTrialId"] is None
-    ):
-        reason_codes.append(
-            "INVALID_LINEAGE"
-        )
-
-    rows = body["rows"]
-
-    required_slices = body[
-        "requiredSlices"
-    ]
-
-    test_metric = None
-    critical_slice_pass = True
-
-    # --------------------------------------------------------
-    # Test rows
-    # --------------------------------------------------------
-
-    invalid_test_row = False
-
-    for row in rows:
-
-        if not isinstance(row, dict):
-            invalid_test_row = True
-            continue
-
-        if set(row.keys()) != {
-            "label",
-            "prediction",
-            "slice",
-        }:
-            invalid_test_row = True
-            continue
-
-        if row["label"] not in {0, 1}:
-            invalid_test_row = True
-
-        if row["prediction"] not in {0, 1}:
-            invalid_test_row = True
-
-        if (
-            not isinstance(row["slice"], str)
-            or row["slice"] == ""
-        ):
-            invalid_test_row = True
-
-    if invalid_test_row:
-        reason_codes.append(
-            "INVALID_TEST_ROW"
-        )
-
-    # --------------------------------------------------------
-    # Empty / invalid rows
-    # --------------------------------------------------------
-
-    if len(rows) == 0 or invalid_test_row:
-
-        test_metric = None
-        critical_slice_pass = False
-
-    else:
-
-        # ----------------------------------------------------
-        # Aggregate accuracy
-        # ----------------------------------------------------
-
-        correct = sum(
-            row["label"] == row["prediction"]
-            for row in rows
-        )
-
-        test_metric = round(
-            correct / len(rows),
-            12,
-        )
-
-        if (
-            test_metric
-            < body["metricFloor"]
-        ):
-            reason_codes.append(
-                "AGGREGATE_FLOOR"
-            )
-
-        # ----------------------------------------------------
-        # Required slices
-        # ----------------------------------------------------
-
-        for slice_name, floor in (
-            required_slices.items()
-        ):
-
-            slice_rows = [
-                row
-                for row in rows
-                if row["slice"] == slice_name
-            ]
-
-            if not slice_rows:
-
-                reason_codes.append(
-                    f"MISSING_SLICE:{slice_name}"
-                )
-
-                critical_slice_pass = False
-                continue
-
-            slice_correct = sum(
-                row["label"] == row["prediction"]
-                for row in slice_rows
-            )
-
-            slice_metric = round(
-                slice_correct
-                / len(slice_rows),
-                12,
-            )
-
-            if slice_metric < floor:
-
-                reason_codes.append(
-                    f"SLICE_FLOOR:{slice_name}"
-                )
-
-                critical_slice_pass = False
-
-    # --------------------------------------------------------
-    # Byte gate
-    # --------------------------------------------------------
-
-    if (
-        body["bytesProcessed"]
-        > body["maxBytes"]
-    ):
-        reason_codes.append(
-            "BYTE_LIMIT"
-        )
-
-    # --------------------------------------------------------
-    # Critical slice result
-    # --------------------------------------------------------
-
-    if (
-        "INVALID_LINEAGE" in reason_codes
-        or "INVALID_INPUT" in reason_codes
-        or "INVALID_TEST_ROW" in reason_codes
-    ):
-        critical_slice_pass = False
-
-    for code in reason_codes:
-
-        if code.startswith(
-            "MISSING_SLICE:"
-        ) or code.startswith(
-            "SLICE_FLOOR:"
-        ):
-            critical_slice_pass = False
-
-    # --------------------------------------------------------
-    # Decision
-    # --------------------------------------------------------
-
-    decision = (
-        "admit"
-        if len(reason_codes) == 0
-        else "reject"
-    )
-
-    return {
-        "runId": run_id,
-        "selectedTrialId": selected_trial_id,
-        "datasetDigest": dataset_digest,
-        "testMetric": test_metric,
-        "criticalSlicePass": critical_slice_pass,
-        "decision": decision,
-        "bytesProcessed": body["bytesProcessed"],
-        "reasonCodes": sorted_reason_codes(
-            reason_codes
-        ),
-    }
-
-
-# ============================================================
-# BQML ENDPOINT
-# ============================================================
-
-@app.post("/bqml")
-async def bqml(request: Request):
-
-    body = await read_json_body(request)
-
-    if not isinstance(body, dict):
-        return bqml_invalid_input_response()
-
-    phase = body.get("phase")
-
-    if phase not in {
-        "select",
-        "evaluate",
-    }:
-        return bqml_invalid_input_response()
-
-    # --------------------------------------------------------
-    # SELECT
-    # --------------------------------------------------------
-
-    if phase == "select":
-
-        run_id = body.get("runId")
-
-        # Calculate candidate response first.
-        response = bqml_select(body)
-
-        if (
-            isinstance(run_id, str)
-            and run_id in BQML_RUNS
-        ):
-
-            stored = BQML_RUNS[run_id]
-
-            # Identical replay.
-            if stored["input"] == body:
-                return stored["response"]
-
-            # Same run ID, different selection input.
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "error": "RUN_ID_CONFLICT"
-                },
-            )
-
-        if isinstance(run_id, str):
-            BQML_RUNS[run_id] = {
-                "input": body,
-                "response": response,
-                "selectedTrialId":
-                    response[
-                        "selectedTrialId"
-                    ],
-                "datasetDigest":
-                    response[
-                        "datasetDigest"
-                    ],
-            }
-
-        return response
-
-    # --------------------------------------------------------
-    # EVALUATE
-    # --------------------------------------------------------
-
-    return bqml_evaluate(body)
